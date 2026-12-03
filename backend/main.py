@@ -1,9 +1,10 @@
 from uuid import UUID, uuid4
-from threading import Lock
 from typing import Literal
-
-from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, Field
+from fastapi import FastAPI, HTTPException, Depends
+from pydantic import BaseModel, Field, ConfigDict
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+from database import TicketRow, get_db
 
 app = FastAPI(title="AI Support Hub")
 Status = Literal["open", "in_progress", "resolved"]
@@ -14,44 +15,38 @@ class TicketInput(BaseModel):
     priority: Literal["low", "medium", "high"] = "medium"
 
 class Ticket(TicketInput):
+    model_config = ConfigDict(from_attributes=True)
     id: UUID
     status: Status = "open"
 
 class StatusUpdate(BaseModel):
     status: Status
 
-tickets: dict[UUID, Ticket] = {}
-lock = Lock()
-
 @app.get("/health")
 def health():
     return {"status": "ok"}
 
 @app.post("/tickets", response_model=Ticket, status_code=201)
-def create_ticket(data: TicketInput):
-    ticket = Ticket(id=uuid4(), **data.model_dump())
-    with lock:
-        tickets[ticket.id] = ticket
+def create_ticket(data: TicketInput, db: Session = Depends(get_db)):
+    ticket = TicketRow(id=str(uuid4()), status="open", **data.model_dump())
+    db.add(ticket)
+    db.commit()
     return ticket
 
 @app.get("/tickets", response_model=list[Ticket])
-def list_tickets():
-    with lock:
-        return list(tickets.values())
+def list_tickets(db: Session = Depends(get_db)):
+    return list(db.scalars(select(TicketRow).order_by(TicketRow.id)))
 
 @app.get("/tickets/{ticket_id}", response_model=Ticket)
-def get_ticket(ticket_id: UUID):
-    with lock:
-        ticket = tickets.get(ticket_id)
+def get_ticket(ticket_id: UUID, db: Session = Depends(get_db)):
+    ticket = db.get(TicketRow, str(ticket_id))
     if ticket is None:
         raise HTTPException(404, "Ticket not found")
     return ticket
 
 @app.patch("/tickets/{ticket_id}", response_model=Ticket)
-def update_ticket(ticket_id: UUID, data: StatusUpdate):
-    with lock:
-        if ticket_id not in tickets:
-            raise HTTPException(404, "Ticket not found")
-        ticket = tickets[ticket_id].model_copy(update={"status": data.status})
-        tickets[ticket_id] = ticket
+def update_ticket(ticket_id: UUID, data: StatusUpdate, db: Session = Depends(get_db)):
+    ticket = get_ticket(ticket_id, db)
+    ticket.status = data.status
+    db.commit()
     return ticket
